@@ -19,6 +19,16 @@ export interface LintResult {
   questionCount: number;
 }
 
+/** A question issue located by an RFC 6901 JSON Pointer into the linted document. */
+export interface LocatedLintIssue extends LintIssue {
+  path: string;
+}
+
+/** RFC 6901 JSON Pointer: "~" becomes "~0" and "/" becomes "~1" in each segment. */
+export function jsonPointer(base: string, ...segments: Array<string | number>): string {
+  return base + segments.map((s) => "/" + String(s).replaceAll("~", "~0").replaceAll("/", "~1")).join("");
+}
+
 function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim().length > 0;
 }
@@ -34,64 +44,74 @@ function isEntryValue(v: unknown): boolean {
 // not an array with >= 2 levels. Semantic question-design advice lives in the
 // official skill, not here.
 export function lintQuestions(input: unknown): LintResult {
-  const issues: LintIssue[] = [];
+  const { ok, issues, questionCount } = lintQuestionsAt(input, "");
+  return { ok, issues: issues.map(({ code, qid, severity, message }) => ({ code, qid, severity, message })), questionCount };
+}
+
+/** lintQuestions with each issue's exact location; `base` is the pointer to the questions map. */
+export function lintQuestionsAt(input: unknown, base: string): { ok: boolean; issues: LocatedLintIssue[]; questionCount: number } {
+  const issues: LocatedLintIssue[] = [];
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    return { ok: false, issues: [{ code: "JEV001", qid: "", severity: "error", message: "questions must be a JSON object mapping id -> question" }], questionCount: 0 };
+    return { ok: false, issues: [{ code: "JEV001", qid: "", severity: "error", message: "questions must be a JSON object mapping id -> question", path: base }], questionCount: 0 };
   }
   const entries = Object.entries(input as Record<string, unknown>);
   if (entries.length === 0) {
-    return { ok: false, issues: [{ code: "JEV001", qid: "", severity: "error", message: "questions map is empty" }], questionCount: 0 };
+    return { ok: false, issues: [{ code: "JEV001", qid: "", severity: "error", message: "questions map is empty", path: base }], questionCount: 0 };
   }
 
   for (const [qid, raw] of entries) {
+    const at = (...segments: Array<string | number>) => jsonPointer(base, qid, ...segments);
+    const add = (code: LintCode, severity: LintIssue["severity"], message: string, path: string) => issues.push({ code, qid, severity, message, path });
     if (qid.trim().length === 0) {
-      issues.push({ code: "JEV001", qid, severity: "error", message: "question id is empty" });
+      add("JEV001", "error", "question id is empty", at());
       continue;
     }
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      issues.push({ code: "JEV001", qid, severity: "error", message: "question must be an object with type/instructions" });
+      add("JEV001", "error", "question must be an object with type/instructions", at());
       continue;
     }
     const q = raw as Record<string, unknown>;
-    const type = q.type as string;
+    const type: unknown = q.type;
     if (type !== "noul" && type !== "choice" && type !== "score") {
-      issues.push({ code: "JEV001", qid, severity: "error", message: `unknown type "${String(type)}": expected noul|choice|score` });
+      // An object type is JSON-encoded: String() throws on {"toString": null}.
+      const shown = typeof type === "object" && type !== null ? JSON.stringify(type) : String(type);
+      add("JEV001", "error", `unknown type "${shown}": expected noul|choice|score`, at("type"));
       continue;
     }
 
     if (q.instructions === undefined) {
-      issues.push({ code: "JEV002", qid, severity: "error", message: "instructions is required (string, object, array, or null)" });
+      add("JEV002", "error", "instructions is required (string, object, array, or null)", at("instructions"));
     } else if (q.instructions !== null && !isEntryValue(q.instructions)) {
-      issues.push({ code: "JEV002", qid, severity: "error", message: "instructions must be a string, JSON object, array, or null" });
+      add("JEV002", "error", "instructions must be a string, JSON object, array, or null", at("instructions"));
     } else if (typeof q.instructions === "string" && !isNonEmptyString(q.instructions)) {
-      issues.push({ code: "JEV002", qid, severity: "error", message: "instructions string is empty" });
+      add("JEV002", "error", "instructions string is empty", at("instructions"));
     }
 
     if (type === "choice") {
       const c = q.criteria as Record<string, unknown> | undefined;
       if (typeof c !== "object" || c === null || Array.isArray(c)) {
-        issues.push({ code: "JEV003", qid, severity: "error", message: "choice criteria must be a map of option -> description (use null when an option needs no detail)" });
+        add("JEV003", "error", "choice criteria must be a map of option -> description (use null when an option needs no detail)", at("criteria"));
       } else {
         const names = Object.keys(c);
         if (names.length < 2) {
-          issues.push({ code: "JEV003", qid, severity: "error", message: `choice needs at least 2 options, found ${names.length} (single-outcome checks are a noul)` });
+          add("JEV003", "error", `choice needs at least 2 options, found ${names.length} (single-outcome checks are a noul)`, at("criteria"));
         }
         const seen = new Set<string>();
         for (const name of names) {
           if (name.trim().length === 0) {
-            issues.push({ code: "JEV003", qid, severity: "error", message: "choice has an empty option name" });
+            add("JEV003", "error", "choice has an empty option name", at("criteria", name));
           }
           if (seen.has(name)) {
-            issues.push({ code: "JEV003", qid, severity: "error", message: `choice has duplicate option name "${name}"` });
+            add("JEV003", "error", `choice has duplicate option name "${name}"`, at("criteria", name));
           }
           seen.add(name);
           const desc = c[name];
           if (desc === undefined) {
-            issues.push({ code: "JEV003", qid, severity: "error", message: `choice option "${name}" must map to a description or null, not undefined` });
+            add("JEV003", "error", `choice option "${name}" must map to a description or null, not undefined`, at("criteria", name));
           } else if (desc !== null && !isEntryValue(desc)) {
-            issues.push({ code: "JEV003", qid, severity: "error", message: `choice option "${name}" description must be a string, object, array, or null` });
+            add("JEV003", "error", `choice option "${name}" description must be a string, object, array, or null`, at("criteria", name));
           } else if (desc === null) {
-            issues.push({ code: "JEV003", qid, severity: "warn", message: `choice option "${name}" has no description — add one when options are confusable` });
+            add("JEV003", "warn", `choice option "${name}" has no description — add one when options are confusable`, at("criteria", name));
           }
         }
       }
@@ -100,17 +120,17 @@ export function lintQuestions(input: unknown): LintResult {
     if (type === "score") {
       const c = q.criteria as unknown;
       if (!Array.isArray(c)) {
-        issues.push({ code: "JEV004", qid, severity: "error", message: "score criteria must be an ordered array of level descriptions, lowest first" });
+        add("JEV004", "error", "score criteria must be an ordered array of level descriptions, lowest first", at("criteria"));
       } else if (c.length < 2) {
-        issues.push({ code: "JEV004", qid, severity: "error", message: `score needs at least 2 levels, found ${c.length}` });
+        add("JEV004", "error", `score needs at least 2 levels, found ${c.length}`, at("criteria"));
       } else {
         c.forEach((level, i) => {
           if (level === undefined) {
-            issues.push({ code: "JEV004", qid, severity: "error", message: `score level ${i} is missing` });
+            add("JEV004", "error", `score level ${i} is missing`, at("criteria", i));
           } else if (typeof level === "string" && level.trim().length === 0) {
-            issues.push({ code: "JEV004", qid, severity: "error", message: `score level ${i} is an empty string` });
+            add("JEV004", "error", `score level ${i} is an empty string`, at("criteria", i));
           } else if (!isEntryValue(level)) {
-            issues.push({ code: "JEV004", qid, severity: "error", message: `score level ${i} must be a string, object, array, or null` });
+            add("JEV004", "error", `score level ${i} must be a string, object, array, or null`, at("criteria", i));
           }
         });
       }
@@ -119,13 +139,13 @@ export function lintQuestions(input: unknown): LintResult {
     if (type === "noul" && q.criteria !== undefined && q.criteria !== null) {
       const c = q.criteria as Record<string, unknown>;
       if (typeof c !== "object" || Array.isArray(c)) {
-        issues.push({ code: "JEV002", qid, severity: "error", message: 'noul criteria must be an object like {"true": "...", "false": "..."}' });
+        add("JEV002", "error", 'noul criteria must be an object like {"true": "...", "false": "..."}', at("criteria"));
       } else {
         for (const key of Object.keys(c)) {
           if (key !== "true" && key !== "false") {
-            issues.push({ code: "JEV002", qid, severity: "warn", message: `noul criteria key "${key}" is ignored — only "true" and "false" apply` });
+            add("JEV002", "warn", `noul criteria key "${key}" is ignored — only "true" and "false" apply`, at("criteria", key));
           } else if (c[key] !== null && c[key] !== undefined && !isEntryValue(c[key])) {
-            issues.push({ code: "JEV002", qid, severity: "error", message: `noul criteria "${key}" must be a string, object, array, or null` });
+            add("JEV002", "error", `noul criteria "${key}" must be a string, object, array, or null`, at("criteria", key));
           }
         }
       }

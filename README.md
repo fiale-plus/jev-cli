@@ -45,7 +45,7 @@ jev decide --pack-file .jev/claim-pack.json --state-file claim.json --format dec
 
 JSON output distinguishes `response`, `gate`, `provenance`, and correlation IDs. `--format decision` prints only `accept`, `review`, `deny`, or `abstain`; diagnostics remain on stderr. `decide` never executes a follow-up command. `ask` and `gate` remain independently usable.
 
-`--pack-file` loads one project-owned pack at the exact path supplied. It uses the same question/policy validation and content hash as bundled packs; there is no registry or implicit search.
+`--pack-file` loads one project-owned pack at the exact path supplied. It uses the same question/policy validation and content hash as bundled packs; there is no registry or implicit search. A pack whose policy names an answer it never asks, gives a rule a different type than its question, or accepts a choice label the question does not offer fails to load, before any request is sent. `jev lint --pack-file <path>` reports every such problem at once.
 
 For the lower-level workflow:
 
@@ -90,6 +90,7 @@ jev ask --state-file ticket.txt --questions pack.json
 jev ask --state-file ticket.json --state-format json --questions pack.json
 echo '{"state":"...","questions":{...}}' | jev ask --request -
 jev lint --questions pack.json   # validate without calling the API
+jev lint --pack-file .jev/claim-pack.json   # validate a whole pack: questions, policy, and how they fit
 ```
 
 `pack.json` maps caller-chosen IDs to questions. IDs are for your code only — never sent to the model, so write complete instructions:
@@ -164,6 +165,26 @@ Each pack carries a state contract in its `state_contract` field, describing the
 - `mode: "all"` (default) takes the worst outcome in the order `deny > abstain > review > accept`; `mode: "any"` is the reverse.
 
 Rules are validated on load: `review_at` above `accept_at`, a choice rule with no accepted label or a repeated one, an out-of-order `range`, or an unknown type fails loudly instead of silently never firing.
+
+Inside a pack the rules are also checked against the pack's questions, because the question set is closed: a rule whose answer is not a pack question (`optional` included, since it could never apply), whose type differs from its question's, or whose accepted choice label is not one of the question's options is an error. A free-standing `--policy` file has no questions to check against, so it gets the structural checks only; at gate time a rule whose answer is missing abstains.
+
+### Pack lint
+
+`jev lint --pack <name>` or `jev lint --pack-file <path>` runs the same check pack loading does and prints every issue, not just the first, as JSON on stdout:
+
+```json
+{
+  "ok": false,
+  "pack": { "name": null, "pack_version": null, "hash": null, "path": ".jev/claim-pack.json" },
+  "questionCount": 1,
+  "ruleCount": 1,
+  "issues": [
+    { "code": "JEV012", "path": "/policy/rules/0/answer", "severity": "error", "message": "rule answer \"relaiton\" is not a question in this pack (questions: \"relation\")" }
+  ]
+}
+```
+
+`path` is an [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON Pointer into the pack file. Codes: `JEV001`–`JEV004` question structure (as `lint --questions`), `JEV010` pack envelope (`pack_version`, `name`, `description`), `JEV011` policy structure, `JEV012` rule answer not a pack question, `JEV013` rule type differs from its question's, `JEV014` accepted label not an option. Exit 1 when any issue is an error; warnings alone exit 0. `name`, `pack_version`, and `hash` are filled only for a valid pack. A missing file or invalid JSON is a usage error on stderr. `--pack`, `--pack-file`, and `--questions` are mutually exclusive, and `--policy` is refused: a policy is cross-checked only inside a pack.
 
 ### Pack identity
 
@@ -265,6 +286,7 @@ jev models
 | `--retries <n>` | Max retries, 0 disables (SDK default 2) |
 | `--concurrency <n>` | Batch concurrency (default 4, max 32) |
 | `--pack <name>` | Bundled questions (ask) or bundled policy (gate, lint) |
+| `--pack-file <path>` | Project pack at exactly this path (ask, decide, gate, lint) |
 | `--policy <file>` | Gate policy file |
 | `--input <file>` | Saved judgment or record for `gate` |
 | `--record <path>` | Write a decision record (noul/choice/score/ask/decide) |

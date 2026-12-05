@@ -19,7 +19,7 @@ Requires Node.js >= 22.
 
 - `src/api/client.ts` — thin wrapper: `createClient`/`systemOne` over `TypeSafeClient`, cost estimate
 - `src/commands/requests.ts` — `noul`/`choice`/`score`/`ask` request builders (same upstream shape), records
-- `src/commands/ops.ts` — `batch` (bounded-concurrency JSONL), `lint` (structural only), `models`
+- `src/commands/ops.ts` — `batch` (bounded-concurrency JSONL), `lint` (structural; packs also cross-check rules against their questions), `models`
 - `src/commands/gate.ts` — offline policy evaluation over a saved response or record
 - `src/commands/replay.ts` — re-emit a stored record, marked `replayed: true`, no API call
 - `src/commands/packs.ts` — pack loading/validation from `packs/`, listed by `jev packs`
@@ -43,6 +43,6 @@ Requires Node.js >= 22.
 - Gating a record against its pack checks identity: changed questions exit 1, changed thresholds warn
 - `--version` reads `package.json` at runtime; the publish workflow fails when a release tag disagrees with it, and stages with `npm stage publish` for manual 2FA approval
 - Tests mock `global.fetch` with real `Response` objects (SDK clones responses); `contract.test.ts` spawns the real CLI
-- Structural lint only; question-design advice lives in the official skill
+- Structural lint only; question-design advice lives in the official skill. Pack lint (`src/cli/packLint.ts`) is the same check pack loading runs, with JSON Pointer paths
 - No eval/calibration or threshold flags on the model-calling path; evaluation runs over saved records
 - No MCP surface: deliberately out of scope

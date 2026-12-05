@@ -170,6 +170,7 @@ export async function handleScore(positionals: string[], global: GlobalOptions, 
 
 export async function handleAsk(global: GlobalOptions, opts: ClientOpts, format: OutputFormat): Promise<void> {
   const hasStateFlags = global.state !== undefined || global.stateFile !== undefined || global.stdin;
+  if (global.pack !== undefined && global.packFile !== undefined) throw new Error("Conflicting inputs: ask takes one pack, --pack or --pack-file.");
   const packSource = global.pack !== undefined ? loadPack(global.pack) : global.packFile !== undefined ? loadPackFile(global.packFile) : null;
   if (packSource !== null) {
     if (global.questions !== undefined) throw new Error("Conflicting inputs: a pack and --questions both supply questions. Use one.");
