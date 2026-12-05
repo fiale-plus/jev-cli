@@ -3,9 +3,9 @@ import { join } from "node:path";
 import type { Questions } from "@typesafe-ai/sdk";
 import { packsDir } from "../utils/package.js";
 import { hashValue } from "../utils/hash.js";
-import { lintQuestions } from "../cli/lint.js";
+import type { PackLintResult } from "../cli/packLint.js";
+import { lintPack } from "../cli/packLint.js";
 import type { GatePolicy } from "../cli/policy.js";
-import { coercePolicy } from "../cli/policy.js";
 import type { OutputFormat } from "../cli/formatters.js";
 import { formatPacks } from "../cli/formatters.js";
 
@@ -43,58 +43,65 @@ export function packNames(): string[] {
   }
 }
 
-function validateRawPack(raw: unknown, expectedName?: string): Pack {
-  const label = expectedName ?? "file";
-  if (typeof raw !== "object" || raw === null) throw new Error(`Invalid pack "${label}": expected a JSON object.`);
-  const record = raw as Record<string, unknown>;
-  if (record.pack_version !== 1) throw new Error(`Invalid pack "${label}": pack_version must be 1.`);
-  if (typeof record.name !== "string") {
-    throw new Error(`Invalid pack "${label}": name is required.`);
-  }
-  if (expectedName !== undefined && record.name !== expectedName) {
-    throw new Error(`Invalid pack "${expectedName}": name must match the file name.`);
-  }
-  if (typeof record.description !== "string" || record.description.trim().length === 0) {
-    throw new Error(`Invalid pack "${label}": description is required.`);
-  }
+/** A bundled pack by name, or a project pack at exactly the supplied path. */
+export type PackSelector = { name: string } | { path: string };
 
-  const questionsLint = lintQuestions(record.questions);
-  if (!questionsLint.ok) {
-    const first = questionsLint.issues.find((i) => i.severity === "error");
-    throw new Error(`Invalid pack "${label}": questions ${first?.qid ? `(${first.qid}) ` : ""}[${first?.code}]: ${first?.message}`);
-  }
-  const policy = coercePolicy(record.policy);
-  return record as unknown as Pack;
+export interface PackInspection {
+  path: string;
+  lint: PackLintResult;
+  /** Set only when the pack has no errors. */
+  loaded: LoadedPack | null;
 }
 
-function loadedPack(pack: Pack, path: string): LoadedPack {
-  const policy = coercePolicy(pack.policy);
-  return { pack, hash: `sha256:${hashValue({ questions: pack.questions, policy })}`, path };
+function readPack(selector: PackSelector): { raw: unknown; path: string } {
+  if ("name" in selector) {
+    const path = packFile(selector.name);
+    try {
+      return { raw: JSON.parse(readFileSync(path, "utf8")) as unknown, path };
+    } catch (err) {
+      const available = packNames();
+      throw new Error(
+        `Unknown pack "${selector.name}" (${err instanceof Error ? err.message : String(err)}). Available: ${available.length > 0 ? available.join(", ") : "none"}.`,
+      );
+    }
+  }
+  try {
+    return { raw: JSON.parse(readFileSync(selector.path, "utf8")) as unknown, path: selector.path };
+  } catch (err) {
+    throw new Error(`Unable to load pack file "${selector.path}": ${err instanceof Error ? err.message : String(err)}.`);
+  }
+}
+
+/**
+ * Read and lint a pack. An unreadable file or invalid JSON throws; every content
+ * problem is reported in `lint`. Loading and `jev lint` share this check, so a pack
+ * that lints clean is exactly a pack that loads.
+ */
+export function inspectPack(selector: PackSelector): PackInspection {
+  const { raw, path } = readPack(selector);
+  const lint = lintPack(raw, "name" in selector ? selector.name : undefined);
+  if (!lint.ok) return { path, lint, loaded: null };
+  const pack = raw as Pack;
+  return { path, lint, loaded: { pack, hash: `sha256:${hashValue({ questions: pack.questions, policy: pack.policy })}`, path } };
+}
+
+function load(selector: PackSelector): LoadedPack {
+  const { lint, loaded } = inspectPack(selector);
+  if (loaded !== null) return loaded;
+  const errors = lint.issues.filter((issue) => issue.severity === "error");
+  const [first] = errors;
+  const label = "name" in selector ? selector.name : selector.path;
+  const more = errors.length > 1 ? ` (+${errors.length - 1} more; run "jev lint ${"name" in selector ? "--pack" : "--pack-file"} ${label}" for all)` : "";
+  throw new Error(`Invalid pack "${label}": ${first.path === "" ? "(document)" : first.path} [${first.code}]: ${first.message}${more}`);
 }
 
 export function loadPack(name: string): LoadedPack {
-  const path = packFile(name);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch (err) {
-    const available = packNames();
-    throw new Error(
-      `Unknown pack "${name}" (${err instanceof Error ? err.message : String(err)}). Available: ${available.length > 0 ? available.join(", ") : "none"}.`,
-    );
-  }
-  return loadedPack(validateRawPack(raw, name), path);
+  return load({ name });
 }
 
 /** Load and validate a pack from exactly the supplied JSON file path. */
 export function loadPackFile(path: string): LoadedPack {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch (err) {
-    throw new Error(`Unable to load pack file "${path}": ${err instanceof Error ? err.message : String(err)}.`);
-  }
-  return loadedPack(validateRawPack(raw), path);
+  return load({ path });
 }
 
 export function listPacks(): Array<{ name: string; pack_version: number; description: string; hash: string; ruleCount: number; questionCount: number }> {

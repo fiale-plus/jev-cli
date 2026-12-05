@@ -8,7 +8,7 @@ import { parsePositiveInt } from "../utils/validation.js";
 import { readJsonFile, readJsonlStream } from "../utils/io.js";
 import { coerceQuestions, lintQuestions } from "../cli/lint.js";
 import { abortSignal } from "./requests.js";
-import { loadPack } from "./packs.js";
+import { inspectPack } from "./packs.js";
 
 interface SettledRow {
   index: number;
@@ -136,28 +136,39 @@ export async function handleBatch(global: GlobalOptions, opts: ClientOpts, forma
 }
 
 export async function handleLint(global: GlobalOptions): Promise<void> {
-  // A pack is linted on load (questions and policy both), so --pack reports the
-  // pack identity rather than a per-question list.
-  if (global.pack !== undefined) {
-    if (global.questions !== undefined) {
-      throw new Error("Conflicting inputs: --pack and --questions. Lint one at a time.");
-    }
-    const { pack, hash, path } = loadPack(global.pack);
-    process.stdout.write(
-      JSON.stringify(
-        {
-          ok: true,
-          pack: { name: pack.name, pack_version: pack.pack_version, hash, path },
-          questionCount: Object.keys(pack.questions).length,
-          ruleCount: pack.policy.rules.length,
-        },
-        null,
-        2,
-      ) + "\n",
-    );
+  const selectors = [
+    ["--pack", global.pack],
+    ["--pack-file", global.packFile],
+    ["--questions", global.questions],
+  ].filter(([, value]) => value !== undefined).map(([flag]) => flag);
+  if (selectors.length > 1) throw new Error(`Conflicting inputs: ${selectors.join(" and ")}. Lint one at a time.`);
+  // A policy is checked against its questions only inside a pack; on its own,
+  // gate checks its structure when it loads, and there is nothing to cross-check.
+  if (global.policy !== undefined) {
+    throw new Error("Invalid --policy for lint: lint checks a policy against its questions inside a pack. Put both in a pack file and run jev lint --pack-file <path>.");
+  }
+  const selector = global.pack !== undefined ? { name: global.pack } : global.packFile !== undefined ? { path: global.packFile } : null;
+  if (selector !== null) {
+    // Same check pack loading runs, reported whole: every issue with its JSON
+    // Pointer into the pack file, warnings included. Exit 1 when any is an error.
+    const { path, lint, loaded } = inspectPack(selector);
+    const report = {
+      ok: lint.ok,
+      pack: {
+        name: loaded?.pack.name ?? null,
+        pack_version: loaded?.pack.pack_version ?? null,
+        hash: loaded?.hash ?? null,
+        path,
+      },
+      questionCount: lint.questionCount,
+      ruleCount: lint.ruleCount,
+      issues: lint.issues,
+    };
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    if (!lint.ok) process.exitCode = 1;
     return;
   }
-  if (!global.questions) throw new Error("Missing --questions <file>: jev lint --questions pack.json.");
+  if (!global.questions) throw new Error("Missing --questions <file>: jev lint --questions pack.json (or --pack <name> / --pack-file <path>).");
   const result = lintQuestions(readJsonFile(global.questions));
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
   if (!result.ok) process.exitCode = 1;

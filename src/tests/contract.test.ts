@@ -770,3 +770,144 @@ describe("record persistence contract (fixture transport)", () => {
     assert.equal(withRecord.pack_hash_matches_record, null);
   });
 });
+
+describe("pack lint contract (fixture transport)", () => {
+  const VERIFY_FILE = join(__dirname, "..", "..", "packs", "verify.json");
+  function workdir(): { dir: string; calls: string } {
+    const dir = mkdtempSync(join(tmpdir(), "jev-packlint-"));
+    return { dir, calls: join(dir, "calls.log") };
+  }
+  function packIn(dir: string, name: string, edit: (pack: Record<string, any>) => void = () => {}): string {
+    const pack = JSON.parse(readFileSync(VERIFY_FILE, "utf8")) as Record<string, any>;
+    pack.name = name;
+    edit(pack);
+    const path = join(dir, `${name}.json`);
+    writeFileSync(path, JSON.stringify(pack));
+    return path;
+  }
+  const BAD_PACKS: Array<[string, (pack: Record<string, any>) => void, string]> = [
+    ["typo", (p) => { p.policy.rules[0].answer = "relaiton"; }, "/policy/rules/0/answer"],
+    ["wrong-type", (p) => { p.policy.rules[0] = { answer: "relation", type: "noul" }; }, "/policy/rules/0/type"],
+    ["bad-label", (p) => { p.policy.rules[0].accept = ["supports", "agrees"]; }, "/policy/rules/0/accept/1"],
+  ];
+  const JUDGMENT = { model: "m", answers: { relation: { type: "choice", choice: "supports", probabilities: { supports: 0.9, contradicts: 0.05, says_nothing: 0.05 }, confidence: 0.9 } } };
+
+  it("lints a custom valid pack file, echoing the supplied path, and still lints bundled packs", async () => {
+    const { dir } = workdir();
+    const path = packIn(dir, "custom");
+    const r = await run(["lint", "--pack-file", path], "", { TYPESAFE_API_KEY: "" });
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout) as { ok: boolean; pack: { name: string; pack_version: number; hash: string; path: string }; issues: unknown[] };
+    assert.equal(out.ok, true);
+    assert.equal(out.pack.path, path);
+    assert.equal(out.pack.name, "custom");
+    assert.equal(out.pack.pack_version, 1);
+    assert.ok(out.pack.hash.startsWith("sha256:"));
+    assert.ok(Array.isArray(out.issues));
+
+    const bundled = await run(["lint", "--pack", "verify"], "", { TYPESAFE_API_KEY: "" });
+    assert.equal(bundled.code, 0, bundled.stderr);
+    const listed = JSON.parse((await run(["packs", "-f", "json"], "", { TYPESAFE_API_KEY: "" })).stdout) as { packs: Array<{ name: string; hash: string }> };
+    const verify = listed.packs.find((p) => p.name === "verify");
+    const lint = JSON.parse(bundled.stdout) as { ok: boolean; pack: { hash: string } };
+    assert.equal(lint.ok, true);
+    assert.equal(lint.pack.hash, verify?.hash);
+  });
+
+  it("reports a typo'd pack with exit 1 and a stable JSON shape on stdout", async () => {
+    const { dir } = workdir();
+    const path = packIn(dir, "typo", BAD_PACKS[0][1]);
+    const r = await run(["lint", "--pack-file", path], "", { TYPESAFE_API_KEY: "" });
+    assert.equal(r.code, 1);
+    assert.equal(r.stderr, "");
+    const out = JSON.parse(r.stdout) as Record<string, any>;
+    assert.deepEqual(Object.keys(out), ["ok", "pack", "questionCount", "ruleCount", "issues"]);
+    assert.equal(out.ok, false);
+    assert.equal(out.pack.name, null);
+    assert.equal(out.pack.pack_version, null);
+    assert.equal(out.pack.hash, null);
+    assert.equal(out.pack.path, path);
+    assert.equal(out.questionCount, 1);
+    assert.equal(out.ruleCount, 1);
+    assert.equal(out.issues.length, 1);
+    assert.equal(out.issues[0].code, "JEV012");
+    assert.equal(out.issues[0].path, "/policy/rules/0/answer");
+  });
+
+  for (const [label, edit, pointer] of BAD_PACKS) {
+    it(`refuses a ${label} pack in ask, decide and gate before any request`, async () => {
+      const { dir, calls } = workdir();
+      const path = packIn(dir, label, edit);
+      const judgment = join(dir, "judgment.json");
+      writeFileSync(judgment, JSON.stringify(JUDGMENT));
+      const commands = [
+        ["ask", "--pack-file", path, "--state", "claim"],
+        ["decide", "--pack-file", path, "--state", "claim"],
+        ["gate", "--pack-file", path, "--input", judgment],
+      ];
+      for (const args of commands) {
+        const r = await run(args, "", { CONTRACT_CALLS: calls });
+        assert.equal(r.code, 1, `${args[0]}: ${r.stderr}`);
+        assert.equal(r.stdout, "", args[0]);
+        assert.ok(r.stderr.includes("Invalid pack"), `${args[0]}: ${r.stderr}`);
+        assert.ok(r.stderr.includes(pointer), `${args[0]}: ${r.stderr}`);
+      }
+      assert.equal(existsSync(calls), false, "no request may be sent for an invalid pack");
+    });
+  }
+
+  it("rejects conflicting pack selectors (lint, ask, gate) and lint --policy with no output and no request", async () => {
+    const { dir, calls } = workdir();
+    const policy = join(dir, "policy.json");
+    writeFileSync(policy, "{}");
+    const questions = join(dir, "q.json");
+    writeFileSync(questions, JSON.stringify(QUESTIONS));
+    const bad = join(dir, "bad.json");
+    writeFileSync(bad, JSON.stringify({ pack_version: 1 }));
+    const cases: Array<[string[], string]> = [
+      [["lint", "--pack", "verify", "--pack-file", VERIFY_FILE], "Conflicting inputs"],
+      [["lint", "--pack-file", VERIFY_FILE, "--questions", questions], "Conflicting inputs"],
+      [["lint", "--questions", questions, "--policy", policy], "Invalid --policy for lint"],
+      // A bundled pack must not silently win over an invalid project pack.
+      [["ask", "--pack", "verify", "--pack-file", bad, "--state", "claim"], "ask takes one pack"],
+      [["gate", "--input", questions, "--pack", "verify", "--pack-file", bad], "gate takes one pack"],
+    ];
+    for (const [args, message] of cases) {
+      const r = await run(args, "", { CONTRACT_CALLS: calls });
+      assert.equal(r.code, 1, args.join(" "));
+      assert.equal(r.stdout, "", args.join(" "));
+      assert.ok(r.stderr.includes(message), `${args.join(" ")}: ${r.stderr}`);
+    }
+    assert.equal(existsSync(calls), false);
+  });
+
+  it("fails with a usage error on an unreadable or non-JSON pack file", async () => {
+    const { dir } = workdir();
+    const garbage = join(dir, "garbage.json");
+    writeFileSync(garbage, "{not json");
+    for (const path of [join(dir, "missing.json"), garbage]) {
+      const r = await run(["lint", "--pack-file", path]);
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, "");
+      assert.ok(r.stderr.includes("Unable to load pack file"), r.stderr);
+    }
+  });
+
+  it("keeps lint --questions output free of pack fields and issue paths", async () => {
+    const { dir } = workdir();
+    const questions = join(dir, "q.json");
+    writeFileSync(questions, JSON.stringify({ q: { type: "choice", instructions: "x", criteria: { a: null, b: "desc" } } }));
+    const r = await run(["lint", "--questions", questions]);
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout) as { ok: boolean; issues: Array<Record<string, unknown>>; questionCount: number };
+    assert.deepEqual(Object.keys(out).sort(), ["issues", "ok", "questionCount"]);
+    assert.ok(out.issues.length > 0);
+    for (const issue of out.issues) assert.deepEqual(Object.keys(issue).sort(), ["code", "message", "qid", "severity"]);
+  });
+
+  it("documents --pack-file in lint --help", async () => {
+    const r = await run(["lint", "--help"], "", { TYPESAFE_API_KEY: "" });
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.stdout.includes("--pack-file"), r.stdout);
+  });
+});

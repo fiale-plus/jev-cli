@@ -1,5 +1,6 @@
 import type { Questions, SystemOneResult } from "@typesafe-ai/sdk";
 import { hashValue } from "../utils/hash.js";
+import { jsonPointer } from "./lint.js";
 
 // Gate decisions map to process exit codes. Acceptance is never inferred from a
 // single confidence number: each rule names the answer and the condition that
@@ -100,98 +101,116 @@ function isNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+/** A policy error located by an RFC 6901 JSON Pointer; `message` is the lintPolicy error text. */
+export interface PolicyIssue {
+  path: string;
+  message: string;
+}
+
 // Structural validation only: a policy that parses here always produces a decision.
 export function lintPolicy(input: unknown): PolicyLint {
-  const errors: string[] = [];
+  const { issues, policy } = lintPolicyAt(input, "");
+  const errors = issues.map((issue) => issue.message);
+  return policy !== undefined ? { ok: true, errors, policy } : { ok: false, errors };
+}
+
+/** lintPolicy with each error's exact location; `base` is the pointer to the policy object. */
+export function lintPolicyAt(input: unknown, base: string): { issues: PolicyIssue[]; policy?: GatePolicy } {
+  const issues: PolicyIssue[] = [];
+  const add = (path: string, message: string) => issues.push({ path, message });
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    return { ok: false, errors: ["policy must be a JSON object"] };
+    return { issues: [{ path: base, message: "policy must be a JSON object" }] };
   }
   const raw = input as Record<string, unknown>;
   if (raw.policy_version !== 1) {
-    errors.push(`policy_version must be 1, found ${JSON.stringify(raw.policy_version ?? null)}`);
+    add(jsonPointer(base, "policy_version"), `policy_version must be 1, found ${JSON.stringify(raw.policy_version ?? null)}`);
   }
   if (typeof raw.name !== "string" || raw.name.trim().length === 0) {
-    errors.push("name must be a non-empty string");
+    add(jsonPointer(base, "name"), "name must be a non-empty string");
   }
   if (raw.mode !== undefined && raw.mode !== "all" && raw.mode !== "any") {
-    errors.push(`mode must be "all" or "any", found ${JSON.stringify(raw.mode)}`);
+    add(jsonPointer(base, "mode"), `mode must be "all" or "any", found ${JSON.stringify(raw.mode)}`);
   }
   if (!Array.isArray(raw.rules) || raw.rules.length === 0) {
-    errors.push("rules must be a non-empty array");
-    return { ok: false, errors };
+    add(jsonPointer(base, "rules"), "rules must be a non-empty array");
+    return { issues };
   }
 
   const seen = new Set<string>();
   raw.rules.forEach((rule, i) => {
     const at = `rules[${i}]`;
+    const field = (...segments: Array<string | number>) => jsonPointer(base, "rules", i, ...segments);
     if (typeof rule !== "object" || rule === null || Array.isArray(rule)) {
-      errors.push(`${at} must be an object`);
+      add(field(), `${at} must be an object`);
       return;
     }
     const r = rule as Record<string, unknown>;
     if (typeof r.answer !== "string" || r.answer.trim().length === 0) {
-      errors.push(`${at}.answer must be a non-empty string`);
+      add(field("answer"), `${at}.answer must be a non-empty string`);
     } else if (seen.has(r.answer)) {
-      errors.push(`${at}.answer "${r.answer}" is declared twice`);
+      add(field("answer"), `${at}.answer "${r.answer}" is declared twice`);
     } else {
       seen.add(r.answer);
     }
     if (r.optional !== undefined && typeof r.optional !== "boolean") {
-      errors.push(`${at}.optional must be a boolean`);
+      add(field("optional"), `${at}.optional must be a boolean`);
     }
 
     if (r.type === "noul") {
       if (r.accept_when !== undefined && r.accept_when !== "yes" && r.accept_when !== "no") {
-        errors.push(`${at}.accept_when must be "yes" or "no"`);
+        add(field("accept_when"), `${at}.accept_when must be "yes" or "no"`);
       }
-      if (r.accept_at !== undefined && !isFraction(r.accept_at)) errors.push(`${at}.accept_at must be a number in [0, 1]`);
-      if (r.review_at !== undefined && !isFraction(r.review_at)) errors.push(`${at}.review_at must be a number in [0, 1]`);
+      if (r.accept_at !== undefined && !isFraction(r.accept_at)) add(field("accept_at"), `${at}.accept_at must be a number in [0, 1]`);
+      if (r.review_at !== undefined && !isFraction(r.review_at)) add(field("review_at"), `${at}.review_at must be a number in [0, 1]`);
       const acceptAt = r.accept_at ?? 0.8;
       const reviewAt = r.review_at ?? 0.5;
       if (isFraction(acceptAt) && isFraction(reviewAt) && reviewAt > acceptAt) {
-        errors.push(`${at}.review_at (${reviewAt}) must be <= accept_at (${acceptAt})`);
+        add(field("review_at"), `${at}.review_at (${reviewAt}) must be <= accept_at (${acceptAt})`);
       }
     } else if (r.type === "choice") {
-      if (!Array.isArray(r.accept) || r.accept.length === 0) {
-        errors.push(`${at}.accept must be a non-empty array of labels`);
-      } else if (r.accept.some((label) => typeof label !== "string" || label.trim().length === 0)) {
-        errors.push(`${at}.accept entries must be non-empty strings`);
-      } else if (new Set(r.accept).size !== r.accept.length) {
-        errors.push(`${at}.accept repeats a label; probability mass would be counted twice`);
+      const labels: unknown[] = Array.isArray(r.accept) ? r.accept : [];
+      const badLabel = labels.findIndex((label) => typeof label !== "string" || label.trim().length === 0);
+      const repeatedLabel = labels.findIndex((label, j) => labels.indexOf(label) !== j);
+      if (labels.length === 0) {
+        add(field("accept"), `${at}.accept must be a non-empty array of labels`);
+      } else if (badLabel !== -1) {
+        add(field("accept", badLabel), `${at}.accept entries must be non-empty strings`);
+      } else if (repeatedLabel !== -1) {
+        add(field("accept", repeatedLabel), `${at}.accept repeats a label; probability mass would be counted twice`);
       }
-      if (r.accept_at !== undefined && !isFraction(r.accept_at)) errors.push(`${at}.accept_at must be a number in [0, 1]`);
-      if (r.review_at !== undefined && !isFraction(r.review_at)) errors.push(`${at}.review_at must be a number in [0, 1]`);
+      if (r.accept_at !== undefined && !isFraction(r.accept_at)) add(field("accept_at"), `${at}.accept_at must be a number in [0, 1]`);
+      if (r.review_at !== undefined && !isFraction(r.review_at)) add(field("review_at"), `${at}.review_at must be a number in [0, 1]`);
       const acceptAt = r.accept_at;
       const reviewAt = r.review_at ?? 0.5;
       if (isFraction(acceptAt) && isFraction(reviewAt) && reviewAt > acceptAt) {
-        errors.push(`${at}.review_at (${reviewAt}) must be <= accept_at (${acceptAt})`);
+        add(field("review_at"), `${at}.review_at (${reviewAt}) must be <= accept_at (${acceptAt})`);
       }
     } else if (r.type === "score") {
       if (r.higher_is_worse !== undefined && typeof r.higher_is_worse !== "boolean") {
-        errors.push(`${at}.higher_is_worse must be a boolean`);
+        add(field("higher_is_worse"), `${at}.higher_is_worse must be a boolean`);
       }
-      if (!isNumber(r.accept_at)) errors.push(`${at}.accept_at must be a finite number`);
-      if (!isNumber(r.review_at)) errors.push(`${at}.review_at must be a finite number`);
+      if (!isNumber(r.accept_at)) add(field("accept_at"), `${at}.accept_at must be a finite number`);
+      if (!isNumber(r.review_at)) add(field("review_at"), `${at}.review_at must be a finite number`);
       if (r.range !== undefined) {
         if (!Array.isArray(r.range) || r.range.length !== 2 || !r.range.every(isNumber)) {
-          errors.push(`${at}.range must be [min, max] with finite numbers`);
+          add(field("range"), `${at}.range must be [min, max] with finite numbers`);
         } else if (r.range[0] >= r.range[1]) {
-          errors.push(`${at}.range min (${r.range[0]}) must be < max (${r.range[1]})`);
+          add(field("range"), `${at}.range min (${r.range[0]}) must be < max (${r.range[1]})`);
         }
       }
       if (isNumber(r.accept_at) && isNumber(r.review_at) && r.higher_is_worse !== false && r.review_at < r.accept_at) {
-        errors.push(`${at}.review_at (${r.review_at}) must be >= accept_at (${r.accept_at}) when higher_is_worse`);
+        add(field("review_at"), `${at}.review_at (${r.review_at}) must be >= accept_at (${r.accept_at}) when higher_is_worse`);
       }
       if (isNumber(r.accept_at) && isNumber(r.review_at) && r.higher_is_worse === false && r.review_at > r.accept_at) {
-        errors.push(`${at}.review_at (${r.review_at}) must be <= accept_at (${r.accept_at}) when higher_is_worse is false`);
+        add(field("review_at"), `${at}.review_at (${r.review_at}) must be <= accept_at (${r.accept_at}) when higher_is_worse is false`);
       }
     } else {
-      errors.push(`${at}.type must be "noul", "choice", or "score"`);
+      add(field("type"), `${at}.type must be "noul", "choice", or "score"`);
     }
   });
 
-  if (errors.length > 0) return { ok: false, errors };
-  return { ok: true, errors, policy: input as GatePolicy };
+  if (issues.length > 0) return { issues };
+  return { issues, policy: input as GatePolicy };
 }
 
 export function coercePolicy(input: unknown): GatePolicy {

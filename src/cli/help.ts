@@ -13,7 +13,7 @@ COMMANDS
   replay                           Re-emit a stored record — no API call
   packs                            List the bundled question packs
   doctor                           Check configuration; --live also checks the API
-  lint                             Validate a questions file without calling the API
+  lint                             Validate a questions file or pack without calling the API
   models                           List models available to your key
 
 STATE (noul/choice/score/ask)
@@ -69,6 +69,7 @@ EXAMPLES
   echo '{"state":"...","questions":{...}}' | jev ask --request -
   jev batch --request requests.jsonl --concurrency 8
   jev lint --questions pack.json
+  jev lint --pack-file .jev/claim-pack.json
   jev models
 
 DOCS
@@ -212,6 +213,36 @@ WHAT IT IS
 
   To gate a stored record, use "jev gate --input <record>"; to compare a stored
   decision against a new one, replay both and diff.
+`;
+
+export const LINT_HELP = `jev lint — Validate questions or a pack without calling the API
+
+USAGE
+  jev lint --questions <file>      One questions map: {"ok","issues","questionCount"}
+  jev lint --pack <name>           A bundled pack
+  jev lint --pack-file <path>      A project pack, at exactly this path
+
+  One selector at a time. --policy is refused: a policy is cross-checked against
+  its questions only inside a pack.
+
+PACK OUTPUT (stdout, JSON)
+  {"ok", "pack": {"name","pack_version","hash","path"}, "questionCount",
+   "ruleCount", "issues": [{"code","path","severity","message"}]}
+  path is an RFC 6901 JSON Pointer into the pack file, e.g. /policy/rules/0/answer.
+  name, pack_version, and hash are null unless the pack is valid. This is the
+  check pack loading runs, so a pack that lints clean is one ask, decide, and
+  gate will load.
+
+CODES
+  JEV001-004  question structure (type, instructions, choice and score criteria)
+  JEV010      pack envelope: pack_version, name, description
+  JEV011      policy structure: thresholds, labels, ranges, types
+  JEV012      a rule's answer is not a question in the pack (optional rules too)
+  JEV013      a rule's type differs from its question's type
+  JEV014      a choice rule accepts a label that is not one of the options
+
+EXIT CODES
+  0  no errors (warnings allowed)   1  errors, or an unreadable file / bad flags
 `;
 
 export const PACKS_HELP = `jev packs — List the bundled question packs

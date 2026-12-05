@@ -4,7 +4,7 @@ import { APIError, TypeSafeError } from "@typesafe-ai/sdk";
 import { parseGlobal, extractGlobalOpts } from "./cli/parseArgs.js";
 import type { OutputFormat } from "./cli/formatters.js";
 import { formatJsonError } from "./cli/formatters.js";
-import { ASK_HELP, BATCH_HELP, DECIDE_HELP, DOCTOR_HELP, GATE_HELP, MAIN_HELP, MODELS_HELP, PACKS_HELP, REPLAY_HELP } from "./cli/help.js";
+import { ASK_HELP, BATCH_HELP, DECIDE_HELP, DOCTOR_HELP, GATE_HELP, LINT_HELP, MAIN_HELP, MODELS_HELP, PACKS_HELP, REPLAY_HELP } from "./cli/help.js";
 import { resolveApiKey } from "./utils/validation.js";
 import { cliVersion } from "./utils/package.js";
 import { handleBatch, handleLint, handleModels } from "./commands/ops.js";
@@ -26,6 +26,7 @@ const HELP_BY_COMMAND: Record<string, string> = {
   replay: REPLAY_HELP,
   packs: PACKS_HELP,
   doctor: DOCTOR_HELP,
+  lint: LINT_HELP,
 };
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);

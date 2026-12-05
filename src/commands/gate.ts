@@ -20,6 +20,7 @@ export interface ResolvedPolicy {
 // enough; `--policy file.json` is for policies tuned on your own data.
 export function resolvePolicy(global: GlobalOptions): ResolvedPolicy {
   if (global.policy !== undefined && (global.pack !== undefined || global.packFile !== undefined)) throw new Error("Conflicting inputs: --policy and pack options are mutually exclusive.");
+  if (global.pack !== undefined && global.packFile !== undefined) throw new Error("Conflicting inputs: gate takes one pack, --pack or --pack-file.");
   if (global.pack !== undefined || global.packFile !== undefined) {
     const loaded = global.pack !== undefined ? loadPack(global.pack) : loadPackFile(global.packFile as string);
     return { policy: loaded.pack.policy, pack: { name: loaded.pack.name, pack_version: loaded.pack.pack_version, hash: loaded.hash }, questionsHash: `sha256:${hashValue(loaded.pack.questions)}`, source: loaded.path };
