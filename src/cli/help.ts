@@ -29,6 +29,7 @@ REQUEST FILE (ask)
   --pack <name>                    Bundled questions/policy pack
   --pack-file <path>               Project-owned questions/policy pack
   --record <path>                  Write a decision record (state hashed, not stored)
+  --record-jsonl <path>            Append the decision record as one JSON line
   --run-id <id>                    Correlate related operations
   --decision-id <id>               Set the decision correlation ID
   --parent-id <id>                 Link this decision to a parent operation
@@ -81,12 +82,20 @@ DISCLAIMER
 export const DECIDE_HELP = `jev decide — Run inference and policy together
 
 USAGE
-  jev decide --pack <name> --state-file <path> [--record <path>]
+  jev decide --pack <name> --state-file <path> [--record <path>] [--record-jsonl <path>]
   jev decide --pack-file <path> --state-file <path> [--format decision]
 
 The policy is explicit in the selected pack. JSON output separates response,
 gate result, provenance, and correlation IDs. Exit codes are accept 0,
 review 2, deny 3, abstain 4; execution failures remain 1.
+
+RECORDS
+  Record destinations are checked before the request: a directory, a parent
+  path that is a file, an unwritable file, or --record and --record-jsonl
+  naming the same file fail with exit 1 and nothing is sent. No decision is
+  printed until every requested record is saved. If saving fails after the
+  request, stdout stays empty, exit is 1, and stderr carries RECORD_WRITE_FAILED
+  with IDs and cost only, never answers or questions.
 `;
 
 export const ASK_HELP = `jev ask — Questions over one state in a single call

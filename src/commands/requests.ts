@@ -1,5 +1,3 @@
-import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { createClient } from "../api/client.js";
 import type { ClientOpts } from "../api/client.js";
 import type { GlobalOptions } from "../cli/parseArgs.js";
@@ -10,7 +8,8 @@ import { parseOption, parsePositiveInt } from "../utils/validation.js";
 import { readJsonFile, readState } from "../utils/io.js";
 import { coerceQuestions } from "../cli/lint.js";
 import type { RecordPackRef } from "../cli/records.js";
-import { buildRecord, writeRecord } from "../cli/records.js";
+import { buildRecord } from "../cli/records.js";
+import { persistRecord, prepareRecordTargets, reportSavedRecords, wantsRecord } from "../cli/persist.js";
 import { loadPack, loadPackFile } from "./packs.js";
 
 export function clientOpts(global: GlobalOptions, apiKey: string): ClientOpts {
@@ -34,6 +33,7 @@ interface EmitOptions {
   format: OutputFormat;
   pack: RecordPackRef | null;
   recordPath: string | undefined;
+  recordJsonlPath: string | undefined;
   runId?: string;
   decisionId?: string;
   parentId?: string;
@@ -42,29 +42,31 @@ interface EmitOptions {
 
 // Successful inference always exits 0. Confidence is data, not authorization:
 // callers decide which answers matter and apply their own policy.
-async function emit({ opts, state, questions, model, format, pack, recordPath, runId, decisionId, parentId, signal }: EmitOptions): Promise<void> {
-  if (recordPath !== undefined) {
-    // Prepared before the request: a bad record path must fail before paying for
-    // an answer that would then have nowhere to go.
-    mkdirSync(dirname(resolve(recordPath)), { recursive: true });
-  }
+async function emit({ opts, state, questions, model, format, pack, recordPath, recordJsonlPath, runId, decisionId, parentId, signal }: EmitOptions): Promise<void> {
+  // Checked before the request: a destination that cannot hold a record must fail
+  // before paying for an answer that would then have nowhere to go.
+  const targets = prepareRecordTargets({ record: recordPath, recordJsonl: recordJsonlPath });
   const client = createClient(opts);
   const started = Date.now();
-  const response = await client.systemOne(
-    {
-      state: state as never,
-      questions,
-      ...(model !== undefined ? { model } : {}),
-    },
-    // Request-scoped options: the client carries no signal, so cancellation has to
-    // travel with the request itself.
-    { ...(signal !== undefined ? { signal } : {}) },
-  );
+  const { data: response, requestId } = await client
+    .systemOne(
+      {
+        state: state as never,
+        questions,
+        ...(model !== undefined ? { model } : {}),
+      },
+      // Request-scoped options: the client carries no signal, so cancellation has to
+      // travel with the request itself.
+      { ...(signal !== undefined ? { signal } : {}) },
+    )
+    .withResponse();
   const latencyMs = Date.now() - started;
-  if (recordPath !== undefined) {
+  if (wantsRecord(targets)) {
     const record = buildRecord({ runId, decisionId, parentId, pack, modelRequested: model, state, questions, latencyMs }, response);
-    writeRecord(recordPath, record);
-    process.stderr.write(`record written: ${recordPath} (${record.decision_id ?? "un-correlated"})\n`);
+    // Every requested record is saved before stdout; a failure throws and leaves
+    // stdout empty.
+    persistRecord(targets, record, requestId);
+    reportSavedRecords(targets, record);
   }
 
   // Broken pipe surfaces via the process error handler; stdout stays the only
@@ -115,7 +117,7 @@ export async function handleNoul(positionals: string[], global: GlobalOptions, o
     model: global.model,
     format,
     pack: null,
-    recordPath: global.record, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId,
+    recordPath: global.record, recordJsonlPath: global.recordJsonl, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId,
     signal: abortSignal(),
   });
 }
@@ -141,7 +143,7 @@ export async function handleChoice(positionals: string[], global: GlobalOptions,
     model: global.model,
     format,
     pack: null,
-    recordPath: global.record, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId,
+    recordPath: global.record, recordJsonlPath: global.recordJsonl, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId,
     signal: abortSignal(),
   });
 }
@@ -161,7 +163,7 @@ export async function handleScore(positionals: string[], global: GlobalOptions, 
     model: global.model,
     format,
     pack: null,
-    recordPath: global.record, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId,
+    recordPath: global.record, recordJsonlPath: global.recordJsonl, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId,
     signal: abortSignal(),
   });
 }
@@ -172,7 +174,7 @@ export async function handleAsk(global: GlobalOptions, opts: ClientOpts, format:
   if (packSource !== null) {
     if (global.questions !== undefined) throw new Error("Conflicting inputs: a pack and --questions both supply questions. Use one.");
     const state = await readState({ ...stateSource(global), extra: [] });
-    await emit({ opts, state, questions: packSource.pack.questions, model: global.model, format, pack: { name: packSource.pack.name, pack_version: packSource.pack.pack_version, hash: packSource.hash }, recordPath: global.record, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId, signal: abortSignal() });
+    await emit({ opts, state, questions: packSource.pack.questions, model: global.model, format, pack: { name: packSource.pack.name, pack_version: packSource.pack.pack_version, hash: packSource.hash }, recordPath: global.record, recordJsonlPath: global.recordJsonl, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId, signal: abortSignal() });
     return;
   }
   if (global.request) {
@@ -185,7 +187,7 @@ export async function handleAsk(global: GlobalOptions, opts: ClientOpts, format:
     }
     const questions = coerceQuestions(raw.questions);
     const model = typeof raw.model === "string" ? raw.model : undefined;
-    await emit({ opts, state: raw.state, questions, model, format, pack: null, recordPath: global.record, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId, signal: abortSignal() });
+    await emit({ opts, state: raw.state, questions, model, format, pack: null, recordPath: global.record, recordJsonlPath: global.recordJsonl, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId, signal: abortSignal() });
     return;
   }
 
@@ -195,5 +197,5 @@ export async function handleAsk(global: GlobalOptions, opts: ClientOpts, format:
   }
   const questions = coerceQuestions(readJsonFile(global.questions));
   const state = await readState({ ...stateSource(global), extra: [] });
-  await emit({ opts, state, questions, model: global.model, format, pack: null, recordPath: global.record, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId, signal: abortSignal() });
+  await emit({ opts, state, questions, model: global.model, format, pack: null, recordPath: global.record, recordJsonlPath: global.recordJsonl, runId: global.runId, decisionId: global.decisionId, parentId: global.parentId, signal: abortSignal() });
 }

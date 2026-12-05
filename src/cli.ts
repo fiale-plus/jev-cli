@@ -15,6 +15,7 @@ import { handleReplay } from "./commands/replay.js";
 import { handleDoctor } from "./commands/doctor.js";
 import { handlePacks } from "./commands/packs.js";
 import { handleDecide } from "./commands/decide.js";
+import { RecordWriteError } from "./cli/persist.js";
 
 const HELP_BY_COMMAND: Record<string, string> = {
   ask: ASK_HELP,
@@ -62,7 +63,7 @@ async function main(): Promise<void> {
 
     case "decide": {
       const opts = clientOpts(global, resolveApiKey(global.apiKey));
-      await handleDecide(global, opts, format);
+      await handleDecide(restArgs, global, opts, format);
       return;
     }
     case "gate":
@@ -123,7 +124,12 @@ main().catch((err) => {
   let code = "ERROR";
   let message: string;
   let details: unknown;
-  if (err instanceof APIError) {
+  if (err instanceof RecordWriteError) {
+    // Inference was paid for; the details say what was saved, never what was answered.
+    code = err.code;
+    message = err.message;
+    details = err.details;
+  } else if (err instanceof APIError) {
     code = `API_${err.status}`;
     message = `TypeSafe API error ${err.status}: ${err.message}`;
     details = err.requestId ? { requestId: err.requestId } : undefined;
