@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import type { Questions, SystemOneResult } from "@typesafe-ai/sdk";
 import { estimateCostUsd } from "../api/client.js";
 import { hashValue, sha256Hex } from "../utils/hash.js";
@@ -67,11 +67,9 @@ export function buildRecord(inputs: RecordInputs, response: SystemOneResult<Ques
   };
 }
 
-export function writeRecord(path: string, record: DecisionRecord): void {
-  writeFileSync(path, JSON.stringify(record, null, 2) + "\n", "utf8");
-}
-export function appendRecordJsonl(path: string, record: DecisionRecord): void {
-  appendFileSync(path, JSON.stringify(record) + "\n", "utf8");
+/** Append one record as a JSON line. `mode` applies only when the append creates the file. */
+export function appendRecordJsonl(path: string, record: DecisionRecord, options: { mode?: number } = {}): void {
+  appendFileSync(path, JSON.stringify(record) + "\n", { encoding: "utf8", ...(options.mode !== undefined ? { mode: options.mode } : {}) });
 }
 
 export function recordCost(record: DecisionRecord): { input_tokens: number; output_tokens: number; estimated_usd: number } {

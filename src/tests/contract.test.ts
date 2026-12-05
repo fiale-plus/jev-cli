@@ -3,13 +3,34 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-// Preload that replaces fetch with a deterministic fixture.
+// Preload that replaces fetch with a deterministic fixture. Test hooks, by env:
+// CONTRACT_CALLS counts requests into a file; CONTRACT_STATUS fails every request
+// with that HTTP status; CONTRACT_BREAK replaces a directory with a plain file while
+// the request is in flight, so a destination valid at preflight fails at write time;
+// CONTRACT_SWAP ({"path", "to": "dir" | {"symlink": target}}) replaces a file with a
+// directory or a symlink in flight, so a record or log that was a regular file at
+// preflight is not one at save time.
 const PRELOAD = `
+import { appendFileSync as __append, mkdirSync as __mkdir, rmSync as __rm, symlinkSync as __symlink, writeFileSync as __write } from "node:fs";
 globalThis.fetch = async (url, init) => {
+  if (process.env.CONTRACT_CALLS) __append(process.env.CONTRACT_CALLS, "call\\n");
+  if (process.env.CONTRACT_STATUS) {
+    return new Response(JSON.stringify({ error: { message: "fixture failure" } }), { status: Number(process.env.CONTRACT_STATUS), headers: { "content-type": "application/json" } });
+  }
+  if (process.env.CONTRACT_BREAK) {
+    __rm(process.env.CONTRACT_BREAK, { recursive: true, force: true });
+    __write(process.env.CONTRACT_BREAK, "not a directory");
+  }
+  if (process.env.CONTRACT_SWAP) {
+    const swap = JSON.parse(process.env.CONTRACT_SWAP);
+    __rm(swap.path, { recursive: true, force: true });
+    if (swap.to === "dir") __mkdir(swap.path);
+    else __symlink(swap.to.symlink, swap.path);
+  }
   const body = init.body ? JSON.parse(init.body) : null;
   if (String(url).endsWith("/v1/models")) {
     return new Response(JSON.stringify({ models: [] }), { status: 200, headers: { "content-type": "application/json" } });
@@ -24,7 +45,7 @@ globalThis.fetch = async (url, init) => {
     if (qq.type === "score") return [id, { type: "score", score: 0, probabilities: { 0: 0.5, 1: 0.5 }, legend: { 0: "low", 1: "high" }, confidence: 0.5 }];
     return [id, { type: "noul", noul: 0.5 }];
   }));
-  return new Response(JSON.stringify({ model: (body && body.model ? body.model : "fixture-model"), answers, usage: { input_tokens: 10, output_tokens: 1 } }), { status: 200, headers: { "content-type": "application/json" } });
+  return new Response(JSON.stringify({ model: (body && body.model ? body.model : "fixture-model"), answers, usage: { input_tokens: 10, output_tokens: 1 } }), { status: 200, headers: { "content-type": "application/json", "x-typesafe-request-id": "req-fixture" } });
 };
 process.argv = [process.execPath, "cli", ...JSON.parse(process.env.CONTRACT_ARGS)];
 await import(${JSON.stringify(join(__dirname, "..", "cli.ts"))});
@@ -377,5 +398,375 @@ describe("gate and record contract (offline)", () => {
     assert.ok(key?.detail.includes("present"));
     assert.equal(r.stdout.includes("contract-fixture"), false);
     assert.ok(parsed.checks.some((c) => c.name === "packs" && c.status === "ok"));
+  });
+});
+
+// Record persistence: a destination that cannot hold a record fails before the
+// request; one that breaks after it leaves stdout empty, so no verdict escapes
+// without the record the caller asked for.
+describe("record persistence contract (fixture transport)", () => {
+  const VERIFY_INSTRUCTIONS = (JSON.parse(readFileSync(join(__dirname, "..", "..", "packs", "verify.json"), "utf8")) as { questions: { relation: { instructions: string } } }).questions.relation.instructions;
+  const COMMANDS: Array<[string, string[]]> = [
+    ["ask", ["ask", "--pack", "verify", "--state", "claim"]],
+    ["decide", ["decide", "--pack", "verify", "--state", "claim", "-f", "decision"]],
+  ];
+
+  function workdir(): { dir: string; calls: string } {
+    const dir = mkdtempSync(join(tmpdir(), "jev-persist-"));
+    return { dir, calls: join(dir, "calls.log") };
+  }
+  function callCount(path: string): number {
+    return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).length : 0;
+  }
+  function jsonError(stderr: string): { code: string; message: string; details?: Record<string, unknown> } {
+    const line = stderr.split("\n").find((l) => l.startsWith('{"error"'));
+    assert.ok(line, `expected a JSON error on stderr, got: ${stderr}`);
+    return (JSON.parse(line) as { error: { code: string; message: string; details?: Record<string, unknown> } }).error;
+  }
+  function tempFiles(dir: string): string[] {
+    return readdirSync(dir).filter((name) => name.endsWith(".tmp"));
+  }
+
+  it("prints no verdict and saves nothing when --record breaks after inference", async () => {
+    for (const [name, base] of COMMANDS) {
+      const { dir, calls } = workdir();
+      const out = join(dir, "out");
+      const log = join(dir, "log.jsonl");
+      writeFileSync(log, "prior\n");
+      const r = await run([...base, "--record", join(out, "r.json"), "--record-jsonl", log], "", { CONTRACT_CALLS: calls, CONTRACT_BREAK: out });
+      assert.equal(r.code, 1, `${name}: ${r.stderr}`);
+      assert.equal(r.stdout, "", `${name}: no verdict may reach stdout`);
+      const err = jsonError(r.stderr);
+      assert.equal(err.code, "RECORD_WRITE_FAILED");
+      assert.equal(err.details?.flag, "--record");
+      assert.deepEqual(err.details?.saved, { record: false, record_jsonl: false });
+      assert.equal(err.details?.request_id, "req-fixture");
+      assert.equal(typeof err.details?.decision_id, "string");
+      assert.equal((err.details?.cost as { input_tokens: number }).input_tokens, 10);
+      assert.equal(callCount(calls), 1);
+      // The record is written before the log, so the log was never touched.
+      assert.equal(readFileSync(log, "utf8"), "prior\n");
+      // Metadata only: no answers, labels, or question text.
+      for (const secret of [VERIFY_INSTRUCTIONS, "probabilities", "answers", "supports"]) {
+        assert.equal(r.stderr.includes(secret), false, `${name}: stderr leaked ${secret}`);
+      }
+    }
+  });
+
+  it("keeps the existing record and reports no partial line when --record-jsonl breaks before the append", async () => {
+    const { dir, calls } = workdir();
+    const logs = join(dir, "logs");
+    const record = join(dir, "r.json");
+    writeFileSync(record, "old-record\n");
+    const r = await run([...COMMANDS[1][1], "--record", record, "--record-jsonl", join(logs, "a.jsonl")], "", { CONTRACT_CALLS: calls, CONTRACT_BREAK: logs });
+    assert.equal(r.code, 1, r.stderr);
+    assert.equal(r.stdout, "");
+    const err = jsonError(r.stderr);
+    assert.equal(err.code, "RECORD_WRITE_FAILED");
+    assert.equal(err.details?.flag, "--record-jsonl");
+    // The log's directory became a file, so the pre-append check fails: nothing was appended.
+    assert.equal(err.details?.jsonl_may_be_partial, false);
+    assert.deepEqual(err.details?.saved, { record: false, record_jsonl: false });
+    assert.equal(readFileSync(record, "utf8"), "old-record\n");
+    assert.deepEqual(tempFiles(dir), []);
+  });
+
+  it("rejects destinations that cannot hold a record before sending anything", async () => {
+    const { dir, calls } = workdir();
+    const plain = join(dir, "plain");
+    writeFileSync(plain, "x");
+    const existingDir = join(dir, "existing");
+    mkdirSync(existingDir);
+    const cases: Array<[string, string]> = [
+      [existingDir, "is a directory"],
+      [join(plain, "r.json"), "not a directory"],
+      [join(plain, "deeper", "r.json"), "not a directory"],
+      [join(dir, "new") + "/", "names a directory"],
+    ];
+    if (process.getuid?.() !== 0) {
+      const readOnly = join(dir, "read-only.json");
+      writeFileSync(readOnly, "kept\n");
+      chmodSync(readOnly, 0o444);
+      cases.push([readOnly, "is not writable"]);
+    }
+    for (const [name, base] of COMMANDS) {
+      for (const flag of ["--record", "--record-jsonl"]) {
+        for (const [target, reason] of cases) {
+          const r = await run([...base, flag, target], "", { CONTRACT_CALLS: calls });
+          assert.equal(r.code, 1, `${name} ${flag} ${target}: ${r.stderr}`);
+          assert.equal(r.stdout, "");
+          const err = jsonError(r.stderr);
+          assert.equal(err.code, "USAGE_ERROR", `${name} ${flag} ${target}: ${err.message}`);
+          assert.ok(err.message.includes(reason), `${name} ${flag} ${target}: ${err.message}`);
+        }
+      }
+    }
+    assert.equal(callCount(calls), 0);
+    assert.equal(existsSync(join(dir, "new")), false);
+    assert.deepEqual(tempFiles(dir), []);
+  });
+
+  it("refuses --record and --record-jsonl naming the same file, or a possible alias of it", async () => {
+    const { dir, calls } = workdir();
+    const existing = join(dir, "x.json");
+    writeFileSync(existing, "kept\n");
+    symlinkSync(existing, join(dir, "link.json"));
+    const pairs: Array<[string, string]> = [
+      [existing, existing],
+      [join(dir, "a", "..", "x.json"), existing],
+      [join(dir, "link.json"), existing],
+      // Neither exists: a case- or normalization-folding volume (default APFS)
+      // would make these one file, and the rename would replace the log.
+      [join(dir, "output.json"), join(dir, "OUTPUT.JSON")],
+      [join(dir, "caf\u00e9.json"), join(dir, "cafe\u0301.json")],
+      [join(dir, "stra\u00dfe.json"), join(dir, "STRASSE.json")],
+    ];
+    for (const [name, base] of COMMANDS) {
+      for (const [record, log] of pairs) {
+        const r = await run([...base, "--record", record, "--record-jsonl", log], "", { CONTRACT_CALLS: calls });
+        assert.equal(r.code, 1, `${name} ${record} ${log}: ${r.stderr}`);
+        assert.equal(r.stdout, "");
+        assert.ok(jsonError(r.stderr).message.includes("Conflicting inputs"), r.stderr);
+      }
+    }
+    assert.equal(callCount(calls), 0);
+    assert.equal(readFileSync(existing, "utf8"), "kept\n");
+    assert.deepEqual(readdirSync(dir).sort(), ["link.json", "x.json"]);
+  });
+
+  it("leaves existing records untouched when the request fails", async () => {
+    for (const [name, base] of COMMANDS) {
+      const { dir } = workdir();
+      const record = join(dir, "r.json");
+      const log = join(dir, "log.jsonl");
+      writeFileSync(record, "old-record\n");
+      chmodSync(record, 0o640);
+      writeFileSync(log, "old-line\n");
+      const r = await run([...base, "--retries", "0", "--record", record, "--record-jsonl", log], "", { CONTRACT_STATUS: "500" });
+      assert.equal(r.code, 1, `${name}: ${r.stderr}`);
+      assert.equal(r.stdout, "");
+      assert.equal(jsonError(r.stderr).code, "API_500");
+      assert.equal(readFileSync(record, "utf8"), "old-record\n");
+      assert.equal(statSync(record).mode & 0o777, 0o640);
+      assert.equal(readFileSync(log, "utf8"), "old-line\n");
+      assert.deepEqual(tempFiles(dir), []);
+    }
+  });
+
+  it("refuses a --record that is the other flag's directory, in either order and case-folded", async () => {
+    for (const [name, base] of COMMANDS) {
+      for (const [record, log] of [
+        ["out", "out/log.jsonl"],
+        ["out/r.json", "out"],
+        ["OUT", "out/log.jsonl"],
+        ["out/r.json", "OUT"],
+      ] as Array<[string, string]>) {
+        const { dir, calls } = workdir();
+        const r = await run([...base, "--record", join(dir, record), "--record-jsonl", join(dir, log)], "", { CONTRACT_CALLS: calls });
+        assert.equal(r.code, 1, `${name} ${record} ${log}: ${r.stderr}`);
+        assert.equal(r.stdout, "");
+        assert.ok(jsonError(r.stderr).message.startsWith("Conflicting inputs"), r.stderr);
+        assert.equal(callCount(calls), 0);
+        assert.deepEqual(readdirSync(dir), [], `${name} ${record} ${log}: no directory may be created`);
+      }
+    }
+  });
+
+  it("refuses a dangling symlink ancestor, alone or made live by the other flag", async () => {
+    const cases: Array<Array<[string, string]>> = [
+      [["--record", "link/r.json"]],
+      [["--record-jsonl", "link/l.jsonl"]],
+      [["--record", "real/r.json"], ["--record-jsonl", "link/l.jsonl"]],
+      [["--record-jsonl", "link/l.jsonl"], ["--record", "real/r.json"]],
+      [["--record", "link/r.json"], ["--record-jsonl", "real/l.jsonl"]],
+      [["--record-jsonl", "real/l.jsonl"], ["--record", "link/r.json"]],
+    ];
+    for (const [name, base] of COMMANDS) {
+      for (const flags of cases) {
+        const { dir, calls } = workdir();
+        symlinkSync(join(dir, "real"), join(dir, "link"));
+        const args = [...base, ...flags.flatMap(([flag, p]) => [flag, join(dir, p)])];
+        const r = await run(args, "", { CONTRACT_CALLS: calls });
+        const label = `${name} ${JSON.stringify(flags)}`;
+        assert.equal(r.code, 1, `${label}: ${r.stderr}`);
+        assert.equal(r.stdout, "");
+        const err = jsonError(r.stderr);
+        assert.equal(err.code, "USAGE_ERROR", label);
+        assert.ok(err.message.includes("symlink to a missing directory"), `${label}: ${err.message}`);
+        assert.equal(callCount(calls), 0);
+        assert.equal(existsSync(join(dir, "real")), false, `${label}: the symlink target must not be created`);
+      }
+    }
+  });
+
+  describe("save-time target swap", () => {
+    function assertWriteFailed(r: RunResult, name: string): void {
+      assert.equal(r.code, 1, `${name}: ${r.stderr}`);
+      assert.equal(r.stdout, "", `${name}: no verdict may reach stdout`);
+      assert.equal(jsonError(r.stderr).code, "RECORD_WRITE_FAILED", name);
+      for (const secret of [VERIFY_INSTRUCTIONS, "probabilities", "answers", "supports"]) {
+        assert.equal(r.stderr.includes(secret), false, `${name}: stderr leaked ${secret}`);
+      }
+    }
+
+    it("fails without a temp file or append when --record becomes a directory", async () => {
+      const { dir, calls } = workdir();
+      const record = join(dir, "r.json");
+      const log = join(dir, "log.jsonl");
+      writeFileSync(record, "old-record\n");
+      writeFileSync(log, "prior\n");
+      const r = await run([...COMMANDS[0][1], "--record", record, "--record-jsonl", log], "", { CONTRACT_CALLS: calls, CONTRACT_SWAP: JSON.stringify({ path: record, to: "dir" }) });
+      assertWriteFailed(r, "record->dir");
+      assert.equal(statSync(record).isDirectory(), true);
+      assert.equal(readFileSync(log, "utf8"), "prior\n");
+      assert.deepEqual(tempFiles(dir), []);
+    });
+
+    it("leaves the victim untouched when --record becomes a symlink", async () => {
+      const { dir, calls } = workdir();
+      const record = join(dir, "r.json");
+      const log = join(dir, "log.jsonl");
+      const victim = join(dir, "victim.txt");
+      writeFileSync(record, "old-record\n");
+      writeFileSync(log, "prior\n");
+      writeFileSync(victim, "victim\n");
+      chmodSync(victim, 0o600);
+      chmodSync(record, 0o644);
+      const r = await run([...COMMANDS[1][1], "--record", record, "--record-jsonl", log], "", { CONTRACT_CALLS: calls, CONTRACT_SWAP: JSON.stringify({ path: record, to: { symlink: victim } }) });
+      assertWriteFailed(r, "record->symlink");
+      assert.equal(readFileSync(victim, "utf8"), "victim\n");
+      assert.equal(statSync(victim).mode & 0o777, 0o600);
+      assert.equal(readFileSync(log, "utf8"), "prior\n");
+      assert.deepEqual(tempFiles(dir), []);
+    });
+
+    it("leaves the victim untouched when the JSONL log becomes a symlink", async () => {
+      for (const [name, base] of COMMANDS) {
+        const { dir, calls } = workdir();
+        const record = join(dir, "r.json");
+        const log = join(dir, "log.jsonl");
+        const victim = join(dir, "victim.txt");
+        writeFileSync(record, "old-record\n");
+        writeFileSync(log, "prior\n");
+        writeFileSync(victim, "victim\n");
+        chmodSync(victim, 0o600);
+        const r = await run([...base, "--record", record, "--record-jsonl", log], "", { CONTRACT_CALLS: calls, CONTRACT_SWAP: JSON.stringify({ path: log, to: { symlink: victim } }) });
+        assertWriteFailed(r, `${name} log->symlink`);
+        const details = jsonError(r.stderr).details;
+        assert.equal(details?.flag, "--record-jsonl");
+        // Refused before the append started, so the log cannot hold a partial line.
+        assert.equal(details?.jsonl_may_be_partial, false);
+        assert.ok(!r.stderr.includes("partial last line"));
+        assert.equal(readFileSync(victim, "utf8"), "victim\n");
+        assert.equal(statSync(victim).mode & 0o777, 0o600);
+        assert.equal(readFileSync(record, "utf8"), "old-record\n");
+        assert.deepEqual(tempFiles(dir), []);
+      }
+    });
+  });
+
+  it("appends to an existing writable log in a read-only directory", async (t) => {
+    if (process.getuid?.() === 0) return t.skip("root ignores directory modes");
+    const { dir, calls } = workdir();
+    const logs = join(dir, "logs");
+    mkdirSync(logs);
+    const log = join(logs, "log.jsonl");
+    writeFileSync(log, "prior\n");
+    chmodSync(logs, 0o555);
+    try {
+      const r = await run([...COMMANDS[0][1], "--record-jsonl", log], "", { CONTRACT_CALLS: calls });
+      assert.equal(r.code, 0, r.stderr);
+      const lines = readFileSync(log, "utf8").split("\n").filter(Boolean);
+      assert.equal(lines.length, 2);
+      assert.equal(lines[0], "prior");
+    } finally {
+      chmodSync(logs, 0o755);
+    }
+  });
+
+  it("validates decide inputs before creating record directories", async () => {
+    const { dir, calls } = workdir();
+    const questions = join(dir, "q.json");
+    writeFileSync(questions, JSON.stringify(QUESTIONS));
+    const target = join(dir, "new", "r.json");
+    const cases: Array<[string[], string]> = [
+      [["--questions", questions], "Conflicting inputs"],
+      [["--pack-file", join(__dirname, "..", "..", "packs", "verify.json")], "Conflicting inputs"],
+      [["stray"], "Invalid argument"],
+    ];
+    for (const [extra, message] of cases) {
+      const r = await run(["decide", "--pack", "verify", "--state", "claim", "--record", target, ...extra], "", { CONTRACT_CALLS: calls });
+      assert.equal(r.code, 1, r.stderr);
+      assert.equal(r.stdout, "");
+      const err = jsonError(r.stderr);
+      assert.equal(err.code, "USAGE_ERROR");
+      assert.ok(err.message.includes(message), err.message);
+    }
+    assert.equal(callCount(calls), 0);
+    assert.equal(existsSync(join(dir, "new")), false);
+  });
+
+  it("decide saves both records, owner-only, before printing its verdict", async () => {
+    const { dir } = workdir();
+    const packPath = join(dir, "pack.json");
+    const pack = JSON.parse(readFileSync(join(__dirname, "..", "..", "packs", "verify.json"), "utf8")) as Record<string, unknown>;
+    writeFileSync(packPath, JSON.stringify({ ...pack, name: "claim-pack" }));
+    const record = join(dir, "new", "sub", "r.json");
+    const log = join(dir, "log.jsonl");
+    const r = await run(["decide", "--pack-file", packPath, "--state", "claim", "--record", record, "--record-jsonl", log, "-f", "decision"]);
+    // The fixture answers the first option at 1/3, below review_at 0.5.
+    assert.equal(r.code, 3, r.stderr);
+    assert.equal(r.stdout, "deny\n");
+    assert.ok(r.stderr.includes("record written") && r.stderr.includes("record appended"), r.stderr);
+    const saved = JSON.parse(readFileSync(record, "utf8")) as { decision_id: string; pack: { name: string } };
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    assert.equal(lines.length, 1);
+    assert.equal((JSON.parse(lines[0]) as { decision_id: string }).decision_id, saved.decision_id);
+    assert.equal(saved.pack.name, "claim-pack");
+    assert.equal(statSync(record).mode & 0o077, 0, "a new record is owner-only");
+    assert.equal(statSync(log).mode & 0o077, 0, "a new log is owner-only");
+
+    const gate = await run(["gate", "--input", record, "--pack-file", packPath]);
+    assert.equal(gate.code, 3, gate.stderr);
+    assert.equal((JSON.parse(gate.stdout) as { provenance: { pack_hash_matches_record: boolean } }).provenance.pack_hash_matches_record, true);
+  });
+
+  it("replaces an existing record whole, keeps its mode, and appends to an existing log", async () => {
+    const { dir } = workdir();
+    const record = join(dir, "r.json");
+    const log = join(dir, "log.jsonl");
+    writeFileSync(record, "old-record\n");
+    chmodSync(record, 0o640);
+    writeFileSync(log, "{\"prior\":true}\n");
+    const r = await run([...COMMANDS[0][1], "--record", record, "--record-jsonl", log]);
+    assert.equal(r.code, 0, r.stderr);
+    const saved = JSON.parse(readFileSync(record, "utf8")) as { record_version: number; decision_id: string };
+    assert.equal(saved.record_version, 1);
+    assert.equal(statSync(record).mode & 0o777, 0o640);
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    assert.equal(lines[0], "{\"prior\":true}");
+    assert.equal((JSON.parse(lines[1]) as { decision_id: string }).decision_id, saved.decision_id);
+    assert.deepEqual(tempFiles(dir), []);
+  });
+
+  it("decide claims no record comparison when it compared none", async () => {
+    const json = await run(["decide", "--pack", "verify", "--state", "claim"]);
+    assert.equal(json.code, 3, json.stderr);
+    const provenance = (JSON.parse(json.stdout) as { provenance: Record<string, unknown> }).provenance;
+    assert.equal(provenance.pack_hash_matches_record, null);
+    assert.equal(provenance.questions_match_record, null);
+    assert.equal(provenance.record_version, null);
+
+    const table = await run(["decide", "--pack", "verify", "--state", "claim", "-f", "table"]);
+    assert.equal(table.code, 3, table.stderr);
+    assert.ok(table.stdout.includes("no record to compare"), table.stdout);
+    assert.equal(table.stdout.includes("matches record"), false);
+
+    const { dir } = workdir();
+    const recorded = await run(["decide", "--pack", "verify", "--state", "claim", "--record", join(dir, "r.json")]);
+    assert.equal(recorded.code, 3, recorded.stderr);
+    const withRecord = (JSON.parse(recorded.stdout) as { provenance: Record<string, unknown> }).provenance;
+    assert.equal(withRecord.record_version, 1);
+    assert.equal(withRecord.pack_hash_matches_record, null);
   });
 });

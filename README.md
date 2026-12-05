@@ -179,7 +179,7 @@ Both the pack hash and that comparison are printed in `json` and `table` output,
 
 ### Records and replay
 
-`--record <path>` writes a decision record next to a normal response (noul/choice/score/ask):
+`--record <path>` writes a decision record next to a normal response (noul/choice/score/ask/decide); `--record-jsonl <path>` appends the same record as one JSON line to a log:
 
 ```json
 {
@@ -198,7 +198,14 @@ Both the pack hash and that comparison are printed in `json` and `table` output,
 
 The state is **hashed, not stored**: a record can live beside a log without carrying the confidential text that produced the decision, while still committing to the exact input the CLI sent. The hash is type-tagged and versioned, so a text state cannot collide with the JSON state that parses to the same bytes. It is an unsigned commitment, not proof of what the model read: only the response, returned by the API under TLS, attests to that.
 
-`jev replay --record <file>` prints those stored answers again with `"replayed": true` — no API call, for re-running downstream policy or comparing a stored decision against a fresh one. Replay is not a rerun: an answer is reproducible only while the model version stays pinned, which is why `model_resolved` is recorded. `<path>` is created along with any missing parent directories, before the request is sent, so a bad path cannot fail after you have paid for an answer.
+`jev replay --record <file>` prints those stored answers again with `"replayed": true` — no API call, for re-running downstream policy or comparing a stored decision against a fresh one. Replay is not a rerun: an answer is reproducible only while the model version stays pinned, which is why `model_resolved` is recorded.
+
+Saving a record has two failure windows:
+
+- **Before the request.** Destinations are checked before anything is sent: a directory, a parent path that is a file, a dangling symlink where a directory should be, an unwritable file, `--record` and `--record-jsonl` resolving to the same file, or one of them naming the directory the other needs exit 1 with nothing paid for. Missing parent directories are created, after the other inputs are validated.
+- **After the request.** A write can still fail (the path changed, the disk filled). Then stdout stays empty and the exit is 1, so a pipeline never receives a verdict whose requested record is missing. stderr carries `RECORD_WRITE_FAILED` with `decision_id`, `run_id`, `model_resolved`, `request_id`, cost, and which destinations were `saved` — never answers, questions, or state. The call was billed; fix the destination and re-run.
+
+`--record` is written to a temporary file beside the target, fsynced, and renamed over it, so an existing record is replaced whole or not at all, and a failed request leaves it untouched. The directory is not fsynced and the JSONL append is not fsynced, so "saved" means written, not durable across power loss. At save time a `--record` or log that is no longer a regular file (a directory or symlink swapped in after the preflight) is refused with `RECORD_WRITE_FAILED`; that is a check, not a lock, and a swap between the check and the write can still win. Records and logs the CLI creates are owner-only (`0600`, narrowed further by your umask); a replaced record keeps its own permission bits, minus setuid/setgid/sticky, but not its owner or hard links. Because a volume may fold case or Unicode normalization, `--record` and `--record-jsonl` names that differ only that way (`out.json` / `OUT.JSON`) are refused as the same file. `--record-jsonl` is appended in place and never rolled back, because other writers may share the log: a failed append can leave a partial last line, and if the `--record` rename fails after the append, the log holds a line whose `--record` file was not written. `gate` and `replay` read single records, not JSONL logs.
 
 ### Doctor
 
@@ -260,7 +267,8 @@ jev models
 | `--pack <name>` | Bundled questions (ask) or bundled policy (gate, lint) |
 | `--policy <file>` | Gate policy file |
 | `--input <file>` | Saved judgment or record for `gate` |
-| `--record <path>` | Write a decision record (noul/choice/score/ask) |
+| `--record <path>` | Write a decision record (noul/choice/score/ask/decide) |
+| `--record-jsonl <path>` | Append the decision record as one JSON line |
 | `--live` | `doctor`: also authenticate, list models, and probe |
 | `-f, --format <json\|table>` | Output format (default `json`) |
 | `--help` | Show help |
